@@ -4,12 +4,9 @@
 package main
 
 import (
-	"encoding/csv"
 	"fmt"
-	"math/big"
 	"net"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +28,9 @@ var (
 	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Bold(true)
 )
 
+// maxHistory is the maximum number of entries retained in the history ring.
+const maxHistory = 30
+
 // View identifies the active screen in the TUI.
 type View int
 
@@ -42,27 +42,13 @@ const (
 	ViewHelp                    // Help screen
 )
 
-// CIDRInfo holds parsed details for one network block.
-type CIDRInfo struct {
-	CIDR        string   // User input or derived CIDR string
-	Network     net.IP   // Network address (host bits cleared)
-	Broadcast   net.IP   // Last address in the range (IPv4 broadcast; IPv6 range end)
-	FirstUsable net.IP   // First assignable host where applicable
-	LastUsable  net.IP   // Last assignable host where applicable
-	TotalHosts  *big.Int // 2^(address bits − prefix)
-	UsableHosts *big.Int // Total minus reserved network/broadcast on typical IPv4 subnets
-	Prefix      int      // CIDR prefix length (e.g. 24)
-	Mask        net.IPMask
-	IsIPv6      bool
-}
-
 // model is the Bubble Tea application state.
 type model struct {
 	input       textinput.Model // Primary CIDR/IP input on the main screen
 	mainInfo    *CIDRInfo       // Latest successful calculation
 	subnets     []CIDRInfo      // Output of VLSM allocation (also used for split list display)
 	vlsmAlloc   []CIDRInfo      // Queued prefix lengths before VLSM allocation (Prefix field only)
-	history     []CIDRInfo      // Newest-first history ring (max 30 entries)
+	history     []CIDRInfo      // Newest-first history ring (max maxHistory entries)
 	currentView View
 	list        list.Model      // Selectable list for split, VLSM results, and history
 	vlsmInput   textinput.Model // Prefix entry while in ViewVLSM
@@ -95,147 +81,7 @@ func initialModel() model {
 	}
 }
 
-// parseCIDR parses "addr/prefix" or a bare IP (treated as /32 for IPv4).
-// Host counts use big.Int so IPv6 ranges do not overflow fixed-width integers.
-func parseCIDR(input string) (*CIDRInfo, error) {
-	input = strings.TrimSpace(input)
-	if input == "" {
-		return nil, fmt.Errorf("empty input")
-	}
-
-	var ipnet *net.IPNet
-	var ip net.IP
-	var err error
-
-	if strings.Contains(input, "/") {
-		ip, ipnet, err = net.ParseCIDR(input)
-	} else {
-		ip = net.ParseIP(input)
-		if ip == nil {
-			return nil, fmt.Errorf("invalid IP address")
-		}
-		_, ipnet, err = net.ParseCIDR(input + "/32")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("invalid CIDR: %w", err)
-	}
-
-	prefix, _ := ipnet.Mask.Size()
-	isIPv6 := ip.To4() == nil
-
-	total := new(big.Int)
-	if isIPv6 {
-		// Set bit (128−prefix) to get 2^(128−prefix) without int64 overflow.
-		total.SetBit(total, 128-prefix, 1)
-	} else {
-		total.SetUint64(1 << uint(32-prefix))
-	}
-
-	usable := new(big.Int).Set(total)
-	if !isIPv6 && prefix <= 30 {
-		usable.Sub(usable, big.NewInt(2)) // reserve network + broadcast
-	}
-
-	broadcast := make(net.IP, len(ipnet.IP))
-	copy(broadcast, ipnet.IP)
-	for i := range broadcast {
-		broadcast[i] |= ^ipnet.Mask[i]
-	}
-
-	first := make(net.IP, len(ipnet.IP))
-	copy(first, ipnet.IP)
-	if !isIPv6 && prefix <= 30 {
-		first[len(first)-1]++
-	}
-
-	last := make(net.IP, len(broadcast))
-	copy(last, broadcast)
-	if !isIPv6 && prefix <= 30 {
-		last[len(last)-1]--
-	}
-
-	return &CIDRInfo{
-		CIDR:        input,
-		Network:     ipnet.IP,
-		Broadcast:   broadcast,
-		FirstUsable: first,
-		LastUsable:  last,
-		TotalHosts:  total,
-		UsableHosts: usable,
-		Prefix:      prefix,
-		Mask:        ipnet.Mask,
-		IsIPv6:      isIPv6,
-	}, nil
-}
-
-// allocateVLSM lays out non-overlapping child subnets inside parent, one per requested prefix.
-// Prefixes are sorted ascending so larger subnets (smaller prefix numbers) are allocated first.
-// IPv4 stepping uses the subnet size; IPv6 uses a simplified increment (see incrementIP).
-func allocateVLSM(parent *CIDRInfo, prefixes []int) ([]CIDRInfo, error) {
-	if parent == nil {
-		return nil, fmt.Errorf("no parent network")
-	}
-	if len(prefixes) == 0 {
-		return nil, fmt.Errorf("no subnets requested")
-	}
-
-	sort.Ints(prefixes)
-
-	_, ipnet, _ := net.ParseCIDR(parent.CIDR)
-	currentIP := make(net.IP, len(ipnet.IP))
-	copy(currentIP, ipnet.IP)
-
-	var allocated []CIDRInfo
-
-	for _, p := range prefixes {
-		if p < parent.Prefix {
-			return nil, fmt.Errorf("subnet /%d is larger than parent", p)
-		}
-
-		cidrStr := fmt.Sprintf("%s/%d", currentIP, p)
-		info, err := parseCIDR(cidrStr)
-		if err != nil {
-			return nil, err
-		}
-		allocated = append(allocated, *info)
-
-		step := uint(1) << uint(32-p)
-		if parent.IsIPv6 {
-			step = 1 << 16 // conservative placeholder; full IPv6 stride not implemented
-		}
-		incrementIP(currentIP, step)
-	}
-
-	return allocated, nil
-}
-
-// incrementIP adds step to ip in place, propagating carry from the least significant byte.
-func incrementIP(ip net.IP, step uint) {
-	for i := len(ip) - 1; i >= 0; i-- {
-		carry := uint(ip[i]) + step
-		ip[i] = byte(carry)
-		step = carry >> 8
-		if step == 0 {
-			break
-		}
-	}
-}
-
-// renderBinaryTree returns a simple text hierarchy for the network (not a full binary trie).
-func renderBinaryTree(info *CIDRInfo) string {
-	if info == nil {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("Binary Tree View (simplified):\n")
-	b.WriteString(fmt.Sprintf("Root: %s/%d\n", info.Network, info.Prefix))
-	b.WriteString("├── Network:  " + info.Network.String() + "\n")
-	b.WriteString("├── Broadcast:" + info.Broadcast.String() + "\n")
-	b.WriteString("└── Usable:   " + info.FirstUsable.String() + " — " + info.LastUsable.String() + "\n")
-	return b.String()
-}
-
-// renderHelp returns a nicely formatted help screen
+// renderHelp returns a nicely formatted help screen.
 func renderHelp() string {
 	helpContent := lipgloss.JoinVertical(lipgloss.Left,
 		titleStyle.Render("❔ Help — Keyboard Shortcuts"),
@@ -269,52 +115,17 @@ func renderHelp() string {
 	return borderStyle.Width(70).Render(helpContent)
 }
 
-// exportToCSV writes a header row and one row per CIDRInfo to filename.
-func exportToCSV(items []CIDRInfo, filename string) error {
-	f, err := os.Create(filename)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	w := csv.NewWriter(f)
-	defer w.Flush()
-
-	if err := w.Write([]string{"CIDR", "Network", "Broadcast", "First Usable", "Last Usable", "Usable Hosts", "Prefix"}); err != nil {
-		return err
-	}
-
-	for _, item := range items {
-		if err := w.Write([]string{
-			item.CIDR,
-			item.Network.String(),
-			item.Broadcast.String(),
-			item.FirstUsable.String(),
-			item.LastUsable.String(),
-			item.UsableHosts.String(),
-			strconv.Itoa(item.Prefix),
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // renderInfo formats the main-screen bordered panel: addresses, hosts, mask, and tree view.
 func renderInfo(info *CIDRInfo) string {
-	hostsStr := info.UsableHosts.String()
-	if info.IsIPv6 {
-		hostsStr += " (very large)"
-	}
 	return borderStyle.Render(lipgloss.JoinVertical(lipgloss.Left,
 		validStyle.Render("✓ "+info.CIDR),
 		fmt.Sprintf("Network     : %s", info.Network),
 		fmt.Sprintf("Broadcast   : %s", info.Broadcast),
 		fmt.Sprintf("Usable      : %s — %s", info.FirstUsable, info.LastUsable),
-		fmt.Sprintf("Hosts       : %s", hostsStr),
+		fmt.Sprintf("Hosts       : %s", info.HostsDisplay()),
 		fmt.Sprintf("Prefix      : /%d", info.Prefix),
 		fmt.Sprintf("Mask        : %s", net.IP(info.Mask)),
-		renderBinaryTree(info),
+		info.RenderTree(),
 	))
 }
 
@@ -323,7 +134,7 @@ func (m model) Init() tea.Cmd {
 	return textinput.Blink
 }
 
-// calculate parses the main input, stores mainInfo, and prepends to history (max 30).
+// calculate parses the main input, stores mainInfo, and prepends to history.
 func (m *model) calculate() {
 	info, err := parseCIDR(m.input.Value())
 	if err != nil {
@@ -333,10 +144,23 @@ func (m *model) calculate() {
 	m.mainInfo = info
 	m.err = nil
 	m.status = ""
+	m.addToHistory(*info)
+}
 
-	m.history = append([]CIDRInfo{*info}, m.history...)
-	if len(m.history) > 30 {
-		m.history = m.history[:30]
+// addToHistory prepends an entry to the history ring, capping at maxHistory.
+func (m *model) addToHistory(info CIDRInfo) {
+	m.history = append([]CIDRInfo{info}, m.history...)
+	if len(m.history) > maxHistory {
+		m.history = m.history[:maxHistory]
+	}
+}
+
+// switchView transitions to a new view, sets a status message, and rebuilds the list if needed.
+func (m *model) switchView(v View, status string) {
+	m.currentView = v
+	m.status = status
+	if v == ViewSubnetSplit || v == ViewVLSM || v == ViewHistory {
+		m.updateList()
 	}
 }
 
@@ -360,20 +184,10 @@ func (m *model) updateList() {
 type listItem struct{ CIDRInfo }
 
 func (i listItem) Title() string       { return i.CIDR }
-func (i listItem) Description() string { return fmt.Sprintf("/%d • %s hosts", i.Prefix, i.UsableHosts) }
+func (i listItem) Description() string { return fmt.Sprintf("/%d • %s hosts", i.Prefix, i.HostsDisplay()) }
 func (i listItem) FilterValue() string { return i.CIDR }
 
 // Update handles resize, keyboard shortcuts, and routes messages to input, VLSM input, or list.
-//
-// Keybindings:
-//   - enter: calculate (main) or queue VLSM prefix (vlsm view)
-//   - s: open subnet split view
-//   - v / a: VLSM mode / run allocation from queued prefixes
-//   - h: history list
-//   - c: copy current CIDR to clipboard
-//   - e: export subnets to timestamped CSV
-//   - esc: reset inputs and return to main view
-//   - q / ctrl+c: quit
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
@@ -402,8 +216,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "s":
 			if m.mainInfo != nil {
-				m.currentView = ViewSubnetSplit
-				m.status = "Enter new prefix in input and press Enter"
+				m.switchView(ViewSubnetSplit, "Enter new prefix in input and press Enter")
 			}
 
 		case "v":
@@ -422,15 +235,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.err = err
 				} else {
 					m.subnets = alloc
-					m.currentView = ViewVLSM
-					m.status = "VLSM allocation complete"
-					m.updateList()
+					m.switchView(ViewVLSM, "VLSM allocation complete")
 				}
 			}
 
 		case "h":
-			m.currentView = ViewHistory
-			m.updateList()
+			m.switchView(ViewHistory, "")
 
 		case "c":
 			if m.mainInfo != nil {
@@ -462,7 +272,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.currentView {
-case ViewVLSM:
+	case ViewVLSM:
 		m.vlsmInput, cmd = m.vlsmInput.Update(msg)
 	case ViewSubnetSplit, ViewHistory:
 		m.list, cmd = m.list.Update(msg)
