@@ -193,9 +193,17 @@ func allocateVLSM(parent *CIDRInfo, prefixes []int) ([]CIDRInfo, error) {
 
 	var allocated []CIDRInfo
 
+	maxPrefix := 32
+	if parent.IsIPv6 {
+		maxPrefix = 128
+	}
+
 	for _, p := range prefixes {
 		if p < parent.Prefix {
 			return nil, fmt.Errorf("subnet /%d is larger than parent", p)
+		}
+		if p < 0 || p > maxPrefix {
+			return nil, fmt.Errorf("prefix /%d out of valid range 0–%d", p, maxPrefix)
 		}
 
 		cidrStr := fmt.Sprintf("%s/%d", currentIP, p)
@@ -276,8 +284,10 @@ func renderHelp() string {
 }
 
 // exportToCSV writes a header row and one row per CIDRInfo to filename.
+// O_EXCL prevents following symlinks or overwriting existing files (CWE-59).
+// Mode 0600 restricts read/write to the owner (CWE-732).
 func exportToCSV(items []CIDRInfo, filename string) (retErr error) {
-	f, err := os.Create(filename)
+	f, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -409,10 +419,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else if prefix, err := strconv.Atoi(m.vlsmInput.Value()); err != nil {
 					m.err = fmt.Errorf("invalid prefix: %w", err)
 				} else {
-					m.vlsmAlloc = append(m.vlsmAlloc, CIDRInfo{Prefix: prefix})
-					m.status = fmt.Sprintf("Added /%d request", prefix)
-					m.err = nil
-					m.vlsmInput.SetValue("")
+					maxPrefix := 32
+					if m.mainInfo.IsIPv6 {
+						maxPrefix = 128
+					}
+					if prefix < 0 || prefix > maxPrefix {
+						m.err = fmt.Errorf("prefix must be 0–%d", maxPrefix)
+					} else {
+						m.vlsmAlloc = append(m.vlsmAlloc, CIDRInfo{Prefix: prefix})
+						m.status = fmt.Sprintf("Added /%d request", prefix)
+						m.err = nil
+						m.vlsmInput.SetValue("")
+					}
 				}
 			}
 
