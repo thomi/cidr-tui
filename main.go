@@ -120,7 +120,10 @@ func parseCIDR(input string) (*CIDRInfo, error) {
 		return nil, fmt.Errorf("invalid CIDR: %w", err)
 	}
 
-	prefix, _ := ipnet.Mask.Size()
+	prefix, bits := ipnet.Mask.Size()
+	if bits == 0 {
+		return nil, fmt.Errorf("non-contiguous subnet mask")
+	}
 	isIPv6 := ip.To4() == nil
 
 	total := new(big.Int)
@@ -181,7 +184,10 @@ func allocateVLSM(parent *CIDRInfo, prefixes []int) ([]CIDRInfo, error) {
 
 	sort.Ints(prefixes)
 
-	_, ipnet, _ := net.ParseCIDR(parent.CIDR)
+	_, ipnet, err := net.ParseCIDR(parent.CIDR)
+	if err != nil {
+		return nil, fmt.Errorf("invalid parent CIDR %q: %w", parent.CIDR, err)
+	}
 	currentIP := make(net.IP, len(ipnet.IP))
 	copy(currentIP, ipnet.IP)
 
@@ -270,15 +276,18 @@ func renderHelp() string {
 }
 
 // exportToCSV writes a header row and one row per CIDRInfo to filename.
-func exportToCSV(items []CIDRInfo, filename string) error {
+func exportToCSV(items []CIDRInfo, filename string) (retErr error) {
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
 	w := csv.NewWriter(f)
-	defer w.Flush()
 
 	if err := w.Write([]string{"CIDR", "Network", "Broadcast", "First Usable", "Last Usable", "Usable Hosts", "Prefix"}); err != nil {
 		return err
@@ -297,7 +306,9 @@ func exportToCSV(items []CIDRInfo, filename string) error {
 			return err
 		}
 	}
-	return nil
+
+	w.Flush()
+	return w.Error()
 }
 
 // renderInfo formats the main-screen bordered panel: addresses, hosts, mask, and tree view.
@@ -393,15 +404,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case ViewMain:
 				m.calculate()
 			case ViewVLSM:
-				if prefix, err := strconv.Atoi(m.vlsmInput.Value()); err == nil && m.mainInfo != nil {
+				if m.mainInfo == nil {
+					m.err = fmt.Errorf("calculate a parent network first")
+				} else if prefix, err := strconv.Atoi(m.vlsmInput.Value()); err != nil {
+					m.err = fmt.Errorf("invalid prefix: %w", err)
+				} else {
 					m.vlsmAlloc = append(m.vlsmAlloc, CIDRInfo{Prefix: prefix})
 					m.status = fmt.Sprintf("Added /%d request", prefix)
+					m.err = nil
 					m.vlsmInput.SetValue("")
 				}
 			}
 
 		case "s":
-			if m.mainInfo != nil {
+			if m.mainInfo == nil {
+				m.err = fmt.Errorf("calculate a network first")
+			} else {
 				m.currentView = ViewSubnetSplit
 				m.status = "Enter new prefix in input and press Enter"
 			}
@@ -412,7 +430,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = "Enter prefix lengths one by one, then 'a' to allocate"
 
 		case "a":
-			if m.mainInfo != nil && len(m.vlsmAlloc) > 0 {
+			if m.mainInfo == nil {
+				m.err = fmt.Errorf("calculate a parent network first")
+			} else if len(m.vlsmAlloc) == 0 {
+				m.err = fmt.Errorf("queue at least one prefix before allocating")
+			} else {
 				prefixes := make([]int, len(m.vlsmAlloc))
 				for i, v := range m.vlsmAlloc {
 					prefixes[i] = v.Prefix
@@ -424,6 +446,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.subnets = alloc
 					m.currentView = ViewVLSM
 					m.status = "VLSM allocation complete"
+					m.err = nil
 					m.updateList()
 				}
 			}
@@ -434,8 +457,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "c":
 			if m.mainInfo != nil {
-				_ = clipboard.WriteAll(m.mainInfo.CIDR)
-				m.status = "Copied: " + m.mainInfo.CIDR
+				if err := clipboard.WriteAll(m.mainInfo.CIDR); err != nil {
+					m.err = fmt.Errorf("clipboard: %w", err)
+				} else {
+					m.status = "Copied: " + m.mainInfo.CIDR
+				}
 			}
 
 		case "e":
