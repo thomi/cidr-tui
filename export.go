@@ -9,15 +9,18 @@ import (
 var csvHeader = []string{"CIDR", "Network", "Broadcast", "First Usable", "Last Usable", "Usable Hosts", "Prefix"}
 
 // exportToCSV writes a header row and one row per CIDRInfo to filename.
-func exportToCSV(items []CIDRInfo, filename string) error {
+func exportToCSV(items []CIDRInfo, filename string) (retErr error) {
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
 	w := csv.NewWriter(f)
-	defer w.Flush()
 
 	if err := w.Write(csvHeader); err != nil {
 		return err
@@ -28,5 +31,7 @@ func exportToCSV(items []CIDRInfo, filename string) error {
 			return err
 		}
 	}
-	return nil
+
+	w.Flush()
+	return w.Error()
 }

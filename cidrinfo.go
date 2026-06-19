@@ -82,7 +82,10 @@ func parseCIDR(input string) (*CIDRInfo, error) {
 		return nil, fmt.Errorf("invalid CIDR: %w", err)
 	}
 
-	prefix, _ := ipnet.Mask.Size()
+	prefix, bits := ipnet.Mask.Size()
+	if bits == 0 {
+		return nil, fmt.Errorf("non-contiguous subnet mask")
+	}
 	isIPv6 := ip.To4() == nil
 
 	total := new(big.Int)
@@ -138,7 +141,10 @@ func allocateVLSM(parent *CIDRInfo, prefixes []int) ([]CIDRInfo, error) {
 
 	sort.Ints(prefixes)
 
-	_, ipnet, _ := net.ParseCIDR(parent.CIDR)
+	_, ipnet, err := net.ParseCIDR(parent.CIDR)
+	if err != nil {
+		return nil, fmt.Errorf("invalid parent CIDR %q: %w", parent.CIDR, err)
+	}
 	currentIP := cloneIP(ipnet.IP)
 
 	var allocated []CIDRInfo
